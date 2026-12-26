@@ -13,8 +13,12 @@ class FileDB
     const ATTRIBUTE_MODIFIED = '_modified';
     const ATTRIBUTE_READONLY = '_readonly';
     const FILE_EXT_JSON = '.json';
+    private const FILE_LOCK = '.filedb.lock';
 
     private $directory;
+
+    /** @var array<string, int> How often this process holds the lock, by lock file */
+    private static array $depth = [];
 
     /** @var array<string, true> Damaged files that are in the error log already */
     private array $reported = [];
@@ -40,14 +44,50 @@ class FileDB
      */
     public function create(array $data): string
     {
-        $created = round(microtime(true));
+        $created = time();
         $id = UUID::generate();
         $data = self::removePrivateFields($data);
         $data[self::ATTRIBUTE_ID] = $id;
         $data[self::ATTRIBUTE_CREATED] = $created;
         $data[self::ATTRIBUTE_MODIFIED] = $created;
-        $this->writeFile($id, $data);
+        $this->exclusive(fn() => $this->writeFile($id, $data));
         return $id;
+    }
+
+    /**
+     * Run $callback while no other process writes to this directory, and return
+     * its result. Every method that writes does so by itself; use it to read a
+     * record, change it and write it back without losing what somebody else
+     * writes in between. Calls may be nested. Reading needs no lock, as a file is
+     * always complete.
+     *
+     * @template T
+     * @param callable(): T $callback
+     * @return T
+     */
+    public function exclusive(callable $callback): mixed
+    {
+        // By real path: a second instance on the same directory must not wait
+        // for the first one.
+        $file = (realpath($this->directory) ?: $this->directory) . DIRECTORY_SEPARATOR . self::FILE_LOCK;
+        $handle = null;
+        if (!isset(self::$depth[$file])) {
+            $handle = fopen($file, 'c');
+            if ($handle === false || !flock($handle, LOCK_EX)) {
+                throw new \RuntimeException('Unable to lock directory: ' . $this->directory);
+            }
+        }
+        self::$depth[$file] = (self::$depth[$file] ?? 0) + 1;
+        try {
+            return $callback();
+        } finally {
+            self::$depth[$file]--;
+            if ($handle !== null) {
+                unset(self::$depth[$file]);
+                flock($handle, LOCK_UN);
+                fclose($handle);
+            }
+        }
     }
 
     /**
@@ -158,17 +198,19 @@ class FileDB
      */
     public function update(string $id, array $data): string
     {
-        $file = $this->directory . DIRECTORY_SEPARATOR . $id . self::FILE_EXT_JSON;
-        if (is_file($file)) {
-            $file_data = $this->readFile($file);
-            if (!self::isReadonly($file_data)) {
-                $data = self::removePrivateFields($data);
-                $data = array_merge($file_data, $data);
-                $data[self::ATTRIBUTE_MODIFIED] = round(microtime(true));
-                $this->writeFile($id, $data);
+        return $this->exclusive(function () use ($id, $data): string {
+            $file = $this->directory . DIRECTORY_SEPARATOR . $id . self::FILE_EXT_JSON;
+            if (is_file($file)) {
+                $file_data = $this->readFile($file);
+                if (!self::isReadonly($file_data)) {
+                    $data = self::removePrivateFields($data);
+                    $data = array_merge($file_data, $data);
+                    $data[self::ATTRIBUTE_MODIFIED] = time();
+                    $this->writeFile($id, $data);
+                }
             }
-        }
-        return $id;
+            return $id;
+        });
     }
 
     /**
@@ -177,7 +219,7 @@ class FileDB
     public function delete(string $id): void
     {
         $files = [$this->directory . DIRECTORY_SEPARATOR . $id . self::FILE_EXT_JSON];
-        $this->deleteFiles($files);
+        $this->exclusive(fn() => $this->deleteFiles($files));
     }
 
     /**
@@ -185,7 +227,7 @@ class FileDB
      */
     public function deleteAll(): void
     {
-        $this->deleteFiles($this->listFiles());
+        $this->exclusive(fn() => $this->deleteFiles($this->listFiles()));
     }
 
     /**
@@ -194,16 +236,23 @@ class FileDB
      */
     public function setReadonly(string $id, bool $readonly): string
     {
-        $file = $this->directory . DIRECTORY_SEPARATOR . $id . self::FILE_EXT_JSON;
-        if (is_file($file)) {
-            $data = $this->readFile($file);
-            $data[self::ATTRIBUTE_READONLY] = $readonly;
-            $data[self::ATTRIBUTE_MODIFIED] = round(microtime(true));
-            $this->writeFile($id, $data);
-        }
-        return $id;
+        return $this->exclusive(function () use ($id, $readonly): string {
+            $file = $this->directory . DIRECTORY_SEPARATOR . $id . self::FILE_EXT_JSON;
+            if (is_file($file)) {
+                $data = $this->readFile($file);
+                $data[self::ATTRIBUTE_READONLY] = $readonly;
+                $data[self::ATTRIBUTE_MODIFIED] = time();
+                $this->writeFile($id, $data);
+            }
+            return $id;
+        });
     }
 
+    /**
+     * Writes to a temporary file that takes the place of the record once it is
+     * complete: a reader never sees half a record, and a write that fails leaves
+     * the old one. To be called with the lock held.
+     */
     private function writeFile(string $id, array $data): void
     {
         $file = $this->directory . DIRECTORY_SEPARATOR . $id . self::FILE_EXT_JSON;
@@ -225,7 +274,35 @@ class FileDB
         if ($json === false) {
             throw new \RuntimeException('Unable to encode JSON for file: ' . $file);
         }
-        if (file_put_contents($file, $json, LOCK_EX) === false) {
+        // Hidden, so that a crash does not leave something that looks like a
+        // record; the next write of this record uses it again.
+        $temporary_file = $this->directory . DIRECTORY_SEPARATOR . '.' . $id . '.tmp';
+        try {
+            $this->writeCompletely($temporary_file, $json, is_file($file) ? fileperms($file) & 0777 : null);
+            if (!rename($temporary_file, $file)) {
+                throw new \RuntimeException('Unable to write file: ' . $file);
+            }
+        } catch (\Throwable $e) {
+            @unlink($temporary_file);
+            throw $e;
+        }
+        clearstatcache(true, $file);
+    }
+
+    private function writeCompletely(string $file, string $content, ?int $permissions): void
+    {
+        $handle = fopen($file, 'w');
+        if ($handle === false) {
+            throw new \RuntimeException('Unable to write file: ' . $file);
+        }
+        if ($permissions !== null) {
+            chmod($file, $permissions);
+        }
+        // Synced, so that after a power failure the new name does not belong to
+        // an empty file.
+        $written = fwrite($handle, $content) === strlen($content) && fsync($handle);
+        fclose($handle);
+        if (!$written) {
             throw new \RuntimeException('Unable to write file: ' . $file);
         }
     }
