@@ -1,6 +1,6 @@
 # VoltCMS FileDB
 
-Flat file DB based on JSON files: one directory per collection, one file per record. PHP 8.1 or later.
+Flat file DB based on JSON files: one directory per collection, one file per record. PHP 8.4 or later.
 
 ```php
 use VoltCMS\FileDB\FileDB;
@@ -42,7 +42,7 @@ $db->deleteAll();
 
 Stored files stay as they are.
 
-- PHP 8.1 or later is required.
+- PHP 8.4 or later is required.
 - `readAll()`, the search and `deleteAll()` no longer throw when a file is damaged; see above. `delete()` and `deleteAll()` remove
   damaged files.
 - `create()` and `update()` replace the file instead of writing into it, so the directory itself must be writable, on a file system
