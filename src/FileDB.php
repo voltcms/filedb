@@ -16,6 +16,9 @@ class FileDB
 
     private $directory;
 
+    /** @var array<string, true> Damaged files that are in the error log already */
+    private array $reported = [];
+
     /**
      * @param string $directory Directory
      */
@@ -120,15 +123,33 @@ class FileDB
     }
 
     /**
-     * Read all records.
+     * Read all records. A file that cannot be read is skipped and named in the
+     * error log once; findDamaged() returns them.
      */
     public function readAll(): array
     {
-        $files = glob($this->directory . DIRECTORY_SEPARATOR . '*' . self::FILE_EXT_JSON);
-        if ($files === false) {
-            return [];
+        $damaged = [];
+        $result = $this->readDirectory($damaged);
+        $this->reported = array_intersect_key($this->reported, $damaged);
+        foreach (array_diff_key($damaged, $this->reported) as $id => $message) {
+            $this->reported[$id] = true;
+            error_log('FileDB: skipping a damaged record. ' . $message);
         }
-        return $this->readFiles($files);
+        return $result;
+    }
+
+    /**
+     * Find the files readAll(), find() and the search of read() skip, because
+     * they are empty, truncated or otherwise not readable. What they held is
+     * unknown: check this before relying on the absence of a record.
+     *
+     * @return array<string, string> What is wrong with them, by ID
+     */
+    public function findDamaged(): array
+    {
+        $damaged = [];
+        $this->readDirectory($damaged);
+        return $damaged;
     }
 
     /**
@@ -160,15 +181,11 @@ class FileDB
     }
 
     /**
-     * Delete all records.
+     * Delete all records, damaged ones included.
      */
     public function deleteAll(): void
     {
-        $files = glob($this->directory . DIRECTORY_SEPARATOR . '*' . self::FILE_EXT_JSON);
-        if ($files === false) {
-            return;
-        }
-        $this->deleteFiles($files);
+        $this->deleteFiles($this->listFiles());
     }
 
     /**
@@ -213,6 +230,45 @@ class FileDB
         }
     }
 
+    /**
+     * The files of all records in alphabetical order. Not glob(), which takes
+     * brackets in the name of the directory for a pattern.
+     */
+    private function listFiles(): array
+    {
+        $names = scandir($this->directory);
+        if ($names === false) {
+            throw new \RuntimeException('Unable to read directory: ' . $this->directory);
+        }
+        $files = [];
+        foreach ($names as $name) {
+            if (str_ends_with($name, self::FILE_EXT_JSON) && !str_starts_with($name, '.')) {
+                $files[] = $this->directory . DIRECTORY_SEPARATOR . $name;
+            }
+        }
+        return $files;
+    }
+
+    /**
+     * @param array<string, string> $damaged Receives the files that cannot be read
+     */
+    private function readDirectory(array &$damaged): array
+    {
+        $result = [];
+        foreach ($this->listFiles() as $file) {
+            try {
+                array_push($result, ...$this->readFiles([$file]));
+            } catch (\RuntimeException $e) {
+                // Another process may just have deleted it.
+                clearstatcache(true, $file);
+                if (is_file($file)) {
+                    $damaged[basename($file, self::FILE_EXT_JSON)] = $e->getMessage();
+                }
+            }
+        }
+        return $result;
+    }
+
     private function readFiles(array $files): array
     {
         $result = [];
@@ -226,7 +282,7 @@ class FileDB
 
     private function readFile($file): array
     {
-        $json = file_get_contents($file);
+        $json = @file_get_contents($file);
         if ($json === false) {
             throw new \RuntimeException('Unable to read file: ' . $file);
         }
@@ -246,8 +302,13 @@ class FileDB
     {
         foreach ($files as $file) {
             if (is_file($file)) {
-                $original_data = $this->readFile($file);
-                if (!self::isReadonly($original_data)) {
+                try {
+                    $readonly = self::isReadonly($this->readFile($file));
+                } catch (\RuntimeException) {
+                    // Nothing can be read from it, so there is nothing to keep.
+                    $readonly = false;
+                }
+                if (!$readonly) {
                     unlink($file);
                 }
             }
