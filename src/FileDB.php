@@ -93,6 +93,33 @@ class FileDB
     }
 
     /**
+     * Find the records whose attribute is exactly this value. Unlike the search
+     * of read(), '*' has no special meaning, so the value may come from anywhere.
+     * Whitespace around it does not count, as it is not stored either.
+     *
+     * @param string $attribute Name of the attribute
+     * @param string $value Value of the attribute
+     * @param bool $caseSensitive Whether upper and lower case differ
+     * @return array[] Records
+     */
+    public function find(string $attribute, string $value, bool $caseSensitive = false): array
+    {
+        $value = trim($value);
+        $result = [];
+        foreach ($this->readAll() as $data) {
+            $candidate = $data[$attribute] ?? null;
+            if ($value === '' || !is_scalar($candidate)) {
+                continue;
+            }
+            $candidate = (string) $candidate;
+            if ($caseSensitive ? $candidate === $value : strcasecmp($candidate, $value) === 0) {
+                $result[] = $data;
+            }
+        }
+        return $result;
+    }
+
+    /**
      * Read all records.
      */
     public function readAll(): array

@@ -2,3 +2,4 @@
 composer.phar
 /.phpunit.cache
 .DS_Store
+/testdata/

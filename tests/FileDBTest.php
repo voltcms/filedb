@@ -139,6 +139,28 @@ class FileDBTest extends TestCase
         $this->assertEmpty($data);
     }
 
+    public function testFindMatchesWholeValuesOnly(): void
+    {
+        $id = $this->db->create(['username' => 'Tester', 'number' => 12, 'list' => ['Tester']]);
+        $star = $this->db->create(['username' => 'Test*']);
+
+        $this->assertSame([$id], array_column($this->db->find('username', ' tester '), '_id'));
+        $this->assertSame([$star], array_column($this->db->find('username', 'test*'), '_id'));
+        $this->assertSame([], $this->db->find('username', '*'));
+        $this->assertSame([], $this->db->find('username', ''));
+        $this->assertSame([$id], array_column($this->db->find('number', '12'), '_id'));
+        $this->assertSame([], $this->db->find('list', 'Tester'));
+        $this->assertSame([], $this->db->find('unknown', 'Tester'));
+    }
+
+    public function testFindCanCompareCaseSensitively(): void
+    {
+        $this->db->create(['username' => 'Tester']);
+
+        $this->assertCount(1, $this->db->find('username', 'Tester', true));
+        $this->assertSame([], $this->db->find('username', 'tester', true));
+    }
+
     public function testDeleteAndDeleteAll(): void
     {
         $id = $this->db->create([
